@@ -1,0 +1,84 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum DraftStatus {
+  NEEDS_CLARIFICATION
+  PENDING_APPROVAL
+  APPROVED
+  EXECUTED
+  REJECTED
+}
+
+enum TransactionStatus {
+  SUCCESSFUL
+  FAILED
+}
+
+model Recipient {
+  id            String   @id @default(uuid())
+  businessId    String
+  name          String
+  aliases       String[] @default([])
+  description   String?
+  accountName   String?
+  bankName      String?
+  accountNumber String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  lines         PaymentLine[]
+  @@index([businessId])
+}
+
+model BusinessRule {
+  id          String   @id @default(uuid())
+  businessId  String
+  name        String
+  description String
+  active      Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  @@index([businessId, active])
+}
+
+model PaymentDraft {
+  id             String      @id @default(uuid())
+  businessId     String
+  instruction    String
+  totalKobo      BigInt
+  currency       String      @default("NGN")
+  status         DraftStatus @default(NEEDS_CLARIFICATION)
+  agentNotes     String?
+  clarification  String?
+  createdAt      DateTime    @default(now())
+  updatedAt      DateTime    @updatedAt
+  lines          PaymentLine[]
+  transactions   PaymentTransaction[]
+  @@index([businessId, status])
+}
+
+model PaymentLine {
+  id          String   @id @default(uuid())
+  draftId     String
+  recipientId String
+  amountKobo  BigInt
+  explanation String?
+  draft       PaymentDraft @relation(fields: [draftId], references: [id], onDelete: Cascade)
+  recipient   Recipient    @relation(fields: [recipientId], references: [id])
+  @@index([draftId])
+}
+
+model PaymentTransaction {
+  id              String            @id @default(uuid())
+  draftId         String
+  reference       String            @unique
+  amountKobo      BigInt
+  status          TransactionStatus
+  providerMessage String
+  createdAt       DateTime          @default(now())
+  draft           PaymentDraft @relation(fields: [draftId], references: [id])
+  @@index([draftId])
+}
