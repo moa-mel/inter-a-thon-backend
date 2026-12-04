@@ -21,17 +21,18 @@ enum TransactionStatus {
 }
 
 model Recipient {
-  id            String   @id @default(uuid())
+  id            String        @id @default(uuid())
   businessId    String
   name          String
-  aliases       String[] @default([])
+  aliases       String[]      @default([])
   description   String?
   accountName   String?
   bankName      String?
   accountNumber String?
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
   lines         PaymentLine[]
+
   @@index([businessId])
 }
 
@@ -42,33 +43,35 @@ model BusinessRule {
   description String
   active      Boolean  @default(true)
   createdAt   DateTime @default(now())
+
   @@index([businessId, active])
 }
 
 model PaymentDraft {
-  id             String      @id @default(uuid())
-  businessId     String
-  instruction    String
-  totalKobo      BigInt
-  currency       String      @default("NGN")
-  status         DraftStatus @default(NEEDS_CLARIFICATION)
-  agentNotes     String?
-  clarification  String?
-  createdAt      DateTime    @default(now())
-  updatedAt      DateTime    @updatedAt
-  lines          PaymentLine[]
-  transactions   PaymentTransaction[]
+  id            String               @id @default(uuid())
+  businessId    String
+  totalCents    BigInt
+  currency      String               @default("USD")
+  status        DraftStatus          @default(NEEDS_CLARIFICATION)
+  agentNotes    String?
+  clarification String?
+  createdAt     DateTime             @default(now())
+  updatedAt     DateTime             @updatedAt
+  lines         PaymentLine[]
+  transactions  PaymentTransaction[]
+
   @@index([businessId, status])
 }
 
 model PaymentLine {
-  id          String   @id @default(uuid())
+  id          String       @id @default(uuid())
   draftId     String
   recipientId String
-  amountKobo  BigInt
+  amountCents BigInt
   explanation String?
   draft       PaymentDraft @relation(fields: [draftId], references: [id], onDelete: Cascade)
   recipient   Recipient    @relation(fields: [recipientId], references: [id])
+
   @@index([draftId])
 }
 
@@ -76,10 +79,12 @@ model PaymentTransaction {
   id              String            @id @default(uuid())
   draftId         String
   reference       String            @unique
-  amountKobo      BigInt
+  amountCents     BigInt
+  currency        String            @default("USD")
   status          TransactionStatus
   providerMessage String
   createdAt       DateTime          @default(now())
-  draft           PaymentDraft @relation(fields: [draftId], references: [id])
+  draft           PaymentDraft      @relation(fields: [draftId], references: [id])
+
   @@index([draftId])
 }

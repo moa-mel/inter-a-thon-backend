@@ -56,7 +56,7 @@ Open http://localhost:3000.
 1. Add recipients on the Recipients tab.
 2. Enter an instruction such as:
 
-   `I received 500000 naira. Pay delivery 20000, allocate 40% to my business,
+   `I received 5000 dollars. Pay delivery 20000, allocate 40% to my business,
    30% to John Partner and the rest to ABC Supplies.`
 
 3. The API asks Gemini to parse the request into structured data.

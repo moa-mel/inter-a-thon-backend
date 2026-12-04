@@ -21,12 +21,12 @@ export class PaymentsService {
     });
     if (!draft) throw new NotFoundException('Payment draft not found');
     if (draft.status !== 'PENDING_APPROVAL') throw new BadRequestException('Draft is not ready for approval');
-    if (!draft.lines.length || draft.lines.some(l => l.amountKobo <= 0n ||
+    if (!draft.lines.length || draft.lines.some(l => l.amountCents <= 0n ||
       !l.recipient.accountName || !l.recipient.bankName || !l.recipient.accountNumber)) {
       throw new BadRequestException('Draft failed final payment-detail validation');
     }
-    const total = draft.lines.reduce((n, l) => n + l.amountKobo, 0n);
-    if (total !== draft.totalKobo) throw new BadRequestException('Allocation total does not match payment total');
+    const total = draft.lines.reduce((n, l) => n + l.amountCents, 0n);
+    if (total !== draft.totalCents) throw new BadRequestException('Allocation total does not match payment total');
 
     const result = await this.prisma.paymentDraft.updateMany({
       where: { id, businessId, status: 'PENDING_APPROVAL' },
@@ -52,7 +52,7 @@ export class PaymentsService {
       await tx.paymentTransaction.createMany({
         data: draft.lines.map(line => ({
           draftId: id, reference: `MOCK-${randomUUID()}`,
-          amountKobo: line.amountKobo, status: 'SUCCESSFUL',
+          amountCents: line.amountCents, status: 'SUCCESSFUL',
           providerMessage: 'Simulated transfer — no money moved',
         })),
       });
