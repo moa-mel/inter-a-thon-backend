@@ -23,12 +23,19 @@ type ParsedInstruction = {
   notes: string;
 };
 
+type ResolvedAllocation = {
+  recipientId: string;
+  recipientName: string;
+  amountDollars: number;
+  percentage: number;
+  isRemainder: boolean;
+  explanation: string;
+};
+
 @Injectable()
 export class AgentService {
   private readonly ai: GoogleGenAI;
   private readonly model: string;
-
-  // Three retries means a maximum of four Gemini attempts.
   private readonly maxRetries = 3;
 
   constructor(
@@ -43,22 +50,17 @@ export class AgentService {
     }
 
     this.ai = new GoogleGenAI({ apiKey: key });
+
     this.model = config.get<string>(
       'GEMINI_MODEL',
       'gemini-2.5-flash',
     );
   }
 
-  /**
-   * Wait before retrying a failed Gemini request.
-   */
   private sleep(ms: number): Promise<void> {
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
-  /**
-   * Check whether the Gemini error is temporary and worth retrying.
-   */
   private isRetryableError(error: unknown): boolean {
     const err = error as any;
 
@@ -83,15 +85,6 @@ export class AgentService {
     );
   }
 
-  /**
-   * Call Gemini with exponential backoff.
-   *
-   * Delays:
-   * Attempt 1: immediately
-   * Attempt 2: after 1 second
-   * Attempt 3: after 2 seconds
-   * Attempt 4: after 4 seconds
-   */
   private async generateWithRetry<T>(
     operation: () => Promise<T>,
   ): Promise<T> {
@@ -109,7 +102,7 @@ export class AgentService {
 
         console.warn(
           `Gemini request failed. Retrying in ${delay}ms. ` +
-          `Attempt ${attempt + 1}/${this.maxRetries}.`,
+          `Retry ${attempt + 1} of ${this.maxRetries}.`,
         );
 
         await this.sleep(delay);
@@ -122,22 +115,81 @@ export class AgentService {
   }
 
   /**
-   * Ask Gemini to interpret the payment instruction.
+   * Gemini extracts the user's intent.
+   * The actual allocation calculations happen in this backend.
    */
   private async interpretInstruction(
     instruction: string,
   ): Promise<ParsedInstruction> {
     const prompt = `
-You are SplitFlow AI, a payment distribution assistant.
+You are SplitFlow AI, an assistant that interprets payment distribution instructions.
 
 The business uses US Dollars (USD).
 
-Rules:
-- Interpret all monetary amounts as USD unless another currency is explicitly specified.
-- Use cents for internal monetary calculations.
-- Never assume an amount is in Nigerian Naira.
-- Ensure all allocations add up exactly to the total payment amount.
-- Return monetary amounts with two decimal places.
+USER PAYMENT INSTRUCTION:
+"${instruction}"
+
+Extract the payment instruction into structured JSON.
+
+Important rules:
+
+1. Extract the exact total payment amount.
+2. Extract every recipient mentioned by the user.
+3. For a fixed amount, populate amountDollars.
+4. For a percentage allocation, populate percentage.
+5. For an allocation described as "the rest", "remaining balance",
+   or "whatever is left", set isRemainder to true.
+6. Do not invent recipients, amounts, percentages, or payment rules.
+7. Do not calculate the final allocation amounts yourself.
+8. For fields that do not apply, use 0.
+9. Monetary values must be in USD, not Nigerian Naira.
+10. Preserve the recipient names exactly as the user provided them.
+11. If the user does not provide enough information, explain this in notes.
+12. Percentages are percentages of the remaining balance after fixed
+    amount allocations. The backend will calculate the amounts.
+13. Return only valid JSON matching the required schema.
+
+Example:
+
+User instruction:
+"I received $500. Pay delivery $20, allocate 40% to my business,
+30% to John Partner and the rest to ABC Supplies."
+
+Expected structure:
+{
+  "totalDollars": 500,
+  "allocations": [
+    {
+      "recipientLabel": "delivery",
+      "amountDollars": 20,
+      "percentage": 0,
+      "isRemainder": false,
+      "explanation": "Fixed delivery payment"
+    },
+    {
+      "recipientLabel": "my business",
+      "amountDollars": 0,
+      "percentage": 40,
+      "isRemainder": false,
+      "explanation": "40 percent of the remaining balance"
+    },
+    {
+      "recipientLabel": "John Partner",
+      "amountDollars": 0,
+      "percentage": 30,
+      "isRemainder": false,
+      "explanation": "30 percent of the remaining balance"
+    },
+    {
+      "recipientLabel": "ABC Supplies",
+      "amountDollars": 0,
+      "percentage": 0,
+      "isRemainder": true,
+      "explanation": "Receives the remaining balance"
+    }
+  ],
+  "notes": "Percentages apply after the fixed delivery payment."
+}
 `;
 
     const response = await this.generateWithRetry(() =>
@@ -150,8 +202,8 @@ Rules:
             type: 'object',
             properties: {
               totalDollars: {
-  type: 'number',
-},
+                type: 'number',
+              },
               allocations: {
                 type: 'array',
                 items: {
@@ -200,7 +252,100 @@ Rules:
       throw new Error('Gemini returned an empty response.');
     }
 
-    return JSON.parse(response.text) as ParsedInstruction;
+    console.log('Gemini raw response:', response.text);
+
+    const parsed = JSON.parse(response.text) as ParsedInstruction;
+
+    console.log('Gemini parsed instruction:', parsed);
+
+    return parsed;
+  }
+
+  /**
+   * Convert dollars into integer cents.
+   */
+  private dollarsToCents(amount: number): bigint {
+    return BigInt(Math.round(amount * 100));
+  }
+
+  /**
+   * Convert a percentage into an amount using integer cents.
+   */
+  private calculatePercentage(
+    balanceCents: bigint,
+    percentage: number,
+  ): bigint {
+    const percentageBasisPoints = BigInt(
+      Math.round(percentage * 100),
+    );
+
+    return (
+      balanceCents * percentageBasisPoints + 5000n
+    ) / 10000n;
+  }
+
+  /**
+   * Resolve a recipient using exact matching first,
+   * then use the configured SIE reranking service.
+   */
+  private async resolveRecipient(
+    label: string,
+    recipients: any[],
+  ) {
+    const normalizedLabel = label.toLowerCase().trim();
+
+    const exact = recipients.find((recipient) => {
+      const nameMatches =
+        recipient.name.toLowerCase() === normalizedLabel;
+
+      const aliasMatches = recipient.aliases.some(
+        (alias: string) =>
+          alias.toLowerCase() === normalizedLabel,
+      );
+
+      return nameMatches || aliasMatches;
+    });
+
+    // Exact matches do not need reranking.
+    if (exact) {
+      return {
+        recipient: exact,
+        suggestions: [],
+      };
+    }
+
+    if (recipients.length === 0) {
+      return {
+        recipient: undefined,
+        suggestions: [],
+      };
+    }
+
+    const ranked = await this.sie.rerank(
+      label,
+      recipients.map((recipient) => ({
+        id: recipient.id,
+        name: recipient.name,
+        aliases: recipient.aliases,
+        description: recipient.description,
+      })),
+    );
+
+    const best = ranked[0];
+
+    const matchedRecipient =
+      best && best.score >= 0.8
+        ? recipients.find(
+            (recipient) => recipient.id === best.id,
+          )
+        : undefined;
+
+    return {
+      recipient: matchedRecipient,
+      suggestions: ranked.slice(0, 3).map(
+        (item) => item.name,
+      ),
+    };
   }
 
   /**
@@ -210,21 +355,29 @@ Rules:
     businessId: string,
     instruction: string,
   ) {
+    if (!instruction?.trim()) {
+      throw new BadRequestException(
+        'Please provide a payment instruction.',
+      );
+    }
+
     let parsed: ParsedInstruction;
 
-    // Only the Gemini interpretation is retried.
-    // Database writes happen later, so retries cannot create duplicate drafts.
+    // Step 1: Interpret the actual user instruction.
     try {
       parsed = await this.interpretInstruction(instruction);
     } catch (error) {
-      console.error('Gemini instruction interpretation failed:', error);
+      console.error(
+        'Gemini instruction interpretation failed:',
+        error,
+      );
 
       throw new ServiceUnavailableException(
         'Our AI service is temporarily busy. Please try again shortly.',
       );
     }
 
-    // Validate Gemini's response.
+    // Step 2: Validate Gemini's response.
     if (
       !Number.isFinite(parsed.totalDollars) ||
       parsed.totalDollars <= 0 ||
@@ -236,15 +389,16 @@ Rules:
       );
     }
 
-    const totalCents = BigInt(
-      Math.round(parsed.totalDollars * 100),
+    const totalCents = this.dollarsToCents(
+      parsed.totalDollars,
     );
 
-    // Load recipients and active business rules.
+    // Step 3: Load recipients and active business rules.
     const [recipients, rules] = await Promise.all([
       this.prisma.recipient.findMany({
         where: { businessId },
       }),
+
       this.prisma.businessRule.findMany({
         where: {
           businessId,
@@ -253,19 +407,15 @@ Rules:
       }),
     ]);
 
-    const lines: Array<{
-      recipientId: string;
-      amountCents: bigint;
-      explanation: string;
-    }> = [];
-
     const unresolved: string[] = [];
     const usedRecipientIds = new Set<string>();
 
-    let allocated = 0n;
-    let remainderAt = -1;
+    const resolvedAllocations: ResolvedAllocation[] = [];
 
-    // Resolve recipients and calculate their allocations.
+    let remainderCount = 0;
+    let percentageTotal = 0;
+
+    // Step 4: Resolve all recipients.
     for (const item of parsed.allocations) {
       const label = String(
         item.recipientLabel ?? '',
@@ -278,146 +428,217 @@ Rules:
         continue;
       }
 
-      // First attempt an exact name or alias match.
-      const exact = recipients.find((recipient) =>
-        recipient.name.toLowerCase() === label.toLowerCase() ||
-        recipient.aliases.some(
-          (alias) => alias.toLowerCase() === label.toLowerCase(),
-        ),
-      );
-
-      // Use SIE to rank recipients.
-      const ranked = await this.sie.rerank(
+      const result = await this.resolveRecipient(
         label,
-        recipients.map((recipient) => ({
-          id: recipient.id,
-          name: recipient.name,
-          aliases: recipient.aliases,
-          description: recipient.description,
-        })),
+        recipients,
       );
 
-      const best = ranked[0];
-
-      const chosen =
-        exact ??
-        (
-          best && best.score >= 0.8
-            ? recipients.find(
-              (recipient) => recipient.id === best.id,
-            )
-            : undefined
-        );
+      const chosen = result.recipient;
 
       if (!chosen) {
         unresolved.push(
           `Please confirm which recipient "${label}" refers to. ` +
-          `Suggestions: ${ranked
-            .slice(0, 3)
-            .map((item) => item.name)
-            .join(', ') || 'none'
-          }.`,
+          `Suggestions: ${result.suggestions.join(', ') || 'none'}.`,
         );
-
         continue;
       }
 
-      // Prevent duplicate recipient allocations.
       if (usedRecipientIds.has(chosen.id)) {
         unresolved.push(
           `"${chosen.name}" appears more than once. ` +
           'Combine or clarify the allocations.',
         );
-
         continue;
       }
 
       usedRecipientIds.add(chosen.id);
 
-      let amount = 0n;
+      const amountDollars = Number(item.amountDollars ?? 0);
+      const percentage = Number(item.percentage ?? 0);
+      const isRemainder = Boolean(item.isRemainder);
 
-      if (item.isRemainder) {
-        if (remainderAt !== -1) {
-          unresolved.push(
-            'Only one remaining-balance allocation is allowed.',
-          );
-          continue;
-        }
-
-        remainderAt = lines.length;
+      if (isRemainder) {
+        remainderCount++;
       } else if (
-        Number.isFinite(item.amountDollars) &&
-        item.amountDollars > 0
+        amountDollars > 0 &&
+        percentage > 0
       ) {
-        amount = BigInt(
-          Math.round(item.amountDollars * 100),
+        unresolved.push(
+          `The allocation for ${chosen.name} has both a fixed amount and a percentage. Please clarify.`,
         );
+        continue;
       } else if (
-        Number.isFinite(item.percentage) &&
-        item.percentage > 0 &&
-        item.percentage <= 100
+        amountDollars <= 0 &&
+        percentage <= 0
       ) {
-        amount =
-          (
-            totalCents *
-            BigInt(Math.round(item.percentage * 100))
-          ) / 10000n;
-      } else {
         unresolved.push(
           `No valid amount or percentage was specified for ${chosen.name}.`,
         );
-
         continue;
       }
 
-      if (!item.isRemainder) {
-        allocated += amount;
+      if (
+        percentage < 0 ||
+        percentage > 100
+      ) {
+        unresolved.push(
+          `The percentage for ${chosen.name} must be between 0 and 100.`,
+        );
+        continue;
       }
 
-      lines.push({
+      if (percentage > 0) {
+        percentageTotal += percentage;
+      }
+
+      resolvedAllocations.push({
         recipientId: chosen.id,
-        amountCents: amount,
+        recipientName: chosen.name,
+        amountDollars,
+        percentage,
+        isRemainder,
         explanation: item.explanation ?? '',
       });
     }
 
-    // Calculate the remaining balance.
-    if (
-      remainderAt >= 0 &&
-      lines[remainderAt]
-    ) {
-      lines[remainderAt].amountCents =
-        totalCents - allocated;
+    // Step 5: Validate remainder configuration.
+    if (remainderCount > 1) {
+      unresolved.push(
+        'Only one remaining-balance allocation is allowed.',
+      );
     }
 
-    // Validate the final allocation total.
-    const sum = lines.reduce(
-      (total, line) => total + line.amountCents,
+    if (percentageTotal > 100.0001) {
+      unresolved.push(
+        'The combined allocation percentages cannot exceed 100%.',
+      );
+    }
+
+    // Step 6: Calculate fixed allocations first.
+    const calculatedLines: Array<{
+      recipientId: string;
+      amountCents: bigint;
+      explanation: string;
+    }> = [];
+
+    let fixedTotal = 0n;
+
+    const fixedAllocations = resolvedAllocations.filter(
+      (item) =>
+        !item.isRemainder &&
+        item.amountDollars > 0,
+    );
+
+    const percentageAllocations = resolvedAllocations.filter(
+      (item) =>
+        !item.isRemainder &&
+        item.percentage > 0,
+    );
+
+    const remainderAllocation = resolvedAllocations.find(
+      (item) => item.isRemainder,
+    );
+
+    for (const item of fixedAllocations) {
+      const amountCents = this.dollarsToCents(
+        item.amountDollars,
+      );
+
+      fixedTotal += amountCents;
+
+      calculatedLines.push({
+        recipientId: item.recipientId,
+        amountCents,
+        explanation: item.explanation,
+      });
+    }
+
+    if (fixedTotal > totalCents) {
+      unresolved.push(
+        'The fixed allocations exceed the total payment amount.',
+      );
+    }
+
+    // Step 7: Percentages apply to the balance after fixed amounts.
+    const remainingAfterFixed =
+      totalCents > fixedTotal
+        ? totalCents - fixedTotal
+        : 0n;
+
+    let percentageAllocated = 0n;
+
+    for (const item of percentageAllocations) {
+      const amountCents = this.calculatePercentage(
+        remainingAfterFixed,
+        item.percentage,
+      );
+
+      percentageAllocated += amountCents;
+
+      calculatedLines.push({
+        recipientId: item.recipientId,
+        amountCents,
+        explanation: item.explanation,
+      });
+    }
+
+    if (percentageAllocated > remainingAfterFixed) {
+      unresolved.push(
+        'The percentage allocations exceed the remaining payment balance.',
+      );
+    }
+
+    // Step 8: Calculate the remainder allocation.
+    const remainingAfterPercentages =
+      remainingAfterFixed > percentageAllocated
+        ? remainingAfterFixed - percentageAllocated
+        : 0n;
+
+    if (remainderAllocation) {
+      calculatedLines.push({
+        recipientId: remainderAllocation.recipientId,
+        amountCents: remainingAfterPercentages,
+        explanation: remainderAllocation.explanation,
+      });
+    } else if (
+      fixedTotal + percentageAllocated !== totalCents
+    ) {
+      unresolved.push(
+        'The allocations do not account for the full payment amount. Add a remaining-balance recipient or adjust the percentages.',
+      );
+    }
+
+    // Step 9: Validate the final allocation sum.
+    const allocationSum = calculatedLines.reduce(
+      (sum, line) => sum + line.amountCents,
       0n,
     );
 
-    if (sum !== totalCents) {
+    if (allocationSum !== totalCents) {
       unresolved.push(
-        `Allocations total $${(
-          Number(sum) / 100
-        ).toLocaleString()} but the payment total is $${parsed.totalDollars.toLocaleString()}.`,
+        `The calculated allocations total $${(
+          Number(allocationSum) / 100
+        ).toFixed(2)}, but the payment total is $${parsed.totalDollars.toFixed(2)}.`,
       );
     }
 
     if (
-      lines.some((line) => line.amountCents <= 0n)
+      calculatedLines.some(
+        (line) => line.amountCents <= 0n,
+      )
     ) {
       unresolved.push(
         'Every recipient allocation must be greater than zero.',
       );
     }
 
-    // Validate recipient bank details.
-    const selected = recipients.filter(
-      (recipient) => usedRecipientIds.has(recipient.id),
+    // Step 10: Validate recipient bank details.
+    const selectedRecipients = recipients.filter(
+      (recipient) =>
+        usedRecipientIds.has(recipient.id),
     );
 
-    for (const recipient of selected) {
+    for (const recipient of selectedRecipients) {
       if (
         !recipient.accountName ||
         !recipient.bankName ||
@@ -430,17 +651,17 @@ Rules:
       }
     }
 
-    // Surface business rules for owner review.
+    // Step 11: Include active business rules for review.
     const ruleNotes = rules.map(
       (rule) => `${rule.name}: ${rule.description}`,
     );
 
     const clarification = [
-      ...unresolved,
+      ...new Set(unresolved),
       ...(ruleNotes.length
         ? [
-          `Review business rules: ${ruleNotes.join(' | ')}`,
-        ]
+            `Review business rules: ${ruleNotes.join(' | ')}`,
+          ]
         : []),
     ];
 
@@ -448,7 +669,8 @@ Rules:
       ? 'NEEDS_CLARIFICATION'
       : 'PENDING_APPROVAL';
 
-    // Create the draft only once, after interpretation and validation.
+    // Step 12: Create the draft.
+    // No money is transferred here.
     return this.prisma.paymentDraft.create({
       data: {
         businessId,
@@ -459,7 +681,7 @@ Rules:
           ? clarification.join('\n')
           : null,
         lines: {
-          create: lines,
+          create: calculatedLines,
         },
       },
       include: {
